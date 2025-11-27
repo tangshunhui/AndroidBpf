@@ -63,7 +63,8 @@ parser.add_argument("-c", "--container", required=True,
 
 parser.add_argument('-s' ,'--symbol', nargs='+',
     required=True,
-    choices=['__system_property_get', 'pthread_create', '__system_property_find', "strcmp", "strstr", "android_dlopen_ext" , "free"],
+    choices=['__system_property_get', 'pthread_create', '__system_property_find',
+        "strcmp", "strstr", "android_dlopen_ext" , "free"],
     help="trace symbol event")
 
 parser.add_argument("-u", "--uid",
@@ -198,86 +199,6 @@ int uprobe_android_free(struct pt_regs *ctx) {
 }
 """
 
-prog_sslsniff = """
-#include <linux/ptrace.h>
-#include <linux/sched.h>        /* For TASK_COMM_LEN */
-
-struct probe_SSL_data_t {
-        u64 timestamp_ns;
-        u32 pid;
-        char comm[TASK_COMM_LEN];
-        char v0[464];
-        u32 len;
-};
-
-BPF_PERF_OUTPUT(perf_SSL_write);
-
-int probe_SSL_write(struct pt_regs *ctx, void *ssl, void *buf, int num) {
-        u32 pid = bpf_get_current_pid_tgid();
-        u32 uid = bpf_get_current_uid_gid();
-        FILTER
-        UID_FILTER
-
-        struct probe_SSL_data_t __data = {0};
-        __data.timestamp_ns = bpf_ktime_get_ns();
-        __data.pid = pid;
-        __data.len = num;
-
-        bpf_get_current_comm(&__data.comm, sizeof(__data.comm));
-
-        if ( buf != 0) {
-                bpf_probe_read_user(&__data.v0, sizeof(__data.v0), buf);
-        }
-
-        perf_SSL_write.perf_submit(ctx, &__data, sizeof(__data));
-        return 0;
-}
-
-BPF_PERF_OUTPUT(perf_SSL_read);
-
-BPF_HASH(bufs, u32, u64);
-
-int probe_SSL_read_enter(struct pt_regs *ctx, void *ssl, void *buf, int num) {
-        u32 pid = bpf_get_current_pid_tgid();
-        u32 uid = bpf_get_current_uid_gid();
-        FILTER
-        UID_FILTER
-
-        bufs.update(&pid, (u64*)&buf);
-        return 0;
-}
-
-int probe_SSL_read_exit(struct pt_regs *ctx, void *ssl, void *buf, int num) {
-        u32 pid = bpf_get_current_pid_tgid();
-        u32 uid = bpf_get_current_uid_gid();
-        FILTER
-        UID_FILTER
-
-        u64 *bufp = bufs.lookup(&pid);
-        if (bufp == 0) {
-                return 0;
-        }
-
-        struct probe_SSL_data_t __data = {0};
-        __data.timestamp_ns = bpf_ktime_get_ns();
-        __data.pid = pid;
-        __data.len = PT_REGS_RC(ctx);
-
-        bpf_get_current_comm(&__data.comm, sizeof(__data.comm));
-
-        if (bufp != 0) {
-                bpf_probe_read_user(&__data.v0, sizeof(__data.v0), (char *)*bufp);
-        }
-
-        bufs.delete(&pid);
-
-        perf_SSL_read.perf_submit(ctx, &__data, sizeof(__data));
-        return 0;
-}
-"""
-
-
-
 bpf_text += prog_data
 
 if "__system_property_get" in args.symbol:
@@ -300,9 +221,6 @@ if "android_dlopen_ext" in args.symbol:
 if "free" in args.symbol:
     bpf_text += prog_android_free
 
-if "ssl" in args.symbol:
-	bpf_text += prog_sslsniff
-
 if args.uid:
     bpf_text = bpf_text.replace('UID_FILTER',
         'if (uid != %s) { return 0; }' % args.uid)
@@ -322,7 +240,7 @@ if args.container:
     if not os.path.exists(binary):
         binary = f"{path}/merged/system/apex/com.android.runtime.debug/lib64/bionic/libc.so"
         linker = f"{path}/merged/system/apex/com.android.runtime.debug/bin/linker64"
-    
+
     if not os.path.exists(binary):
         binary = f"{path}/merged/system/apex/com.android.runtime/lib64/bionic/libc.so"
         linker = f"{path}/merged/system/apex/com.android.runtime/bin/linker64"
@@ -360,16 +278,6 @@ if "android_dlopen_ext" in args.symbol:
 
 if "free" in args.symbol:
     b.attach_uprobe(name=binary, sym="free", fn_name="uprobe_android_free");
-
-if "ssl" in args.symbol:
-    b.attach_uprobe(name=ssl, sym="SSL_write", fn_name="probe_SSL_write",
-                    pid=args.pid or -1)
-    b.attach_uprobe(name="ssl", sym="SSL_read", fn_name="probe_SSL_read_enter",
-                    pid=args.pid or -1)
-    b.attach_uretprobe(name="ssl", sym="SSL_read",
-                       fn_name="probe_SSL_read_exit", pid=args.pid or -1)
-
-    
 
 
 def print_event(cpu, data, size):
